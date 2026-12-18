@@ -3721,8 +3721,9 @@ class App(WaveformMixin, ctk.CTk):
             return None
         if busy and unrendered:
             return (
-                "A job is still running and unrendered analysis results are in memory.\n\n"
-                "Closing now will cancel the running job and discard the analyzed results. "
+                "A job is still running and analyzed tracks have not been rendered.\n\n"
+                "Closing now will cancel the job and clear the results table. "
+                "Analyze again later to restore cached measurements. "
                 "Are you sure you want to quit?"
             )
         if busy:
@@ -3732,8 +3733,9 @@ class App(WaveformMixin, ctk.CTk):
                 "Are you sure you want to quit?"
             )
         return (
-            "You have unrendered analysis results that will be lost when you close.\n\n"
-            "Render the analyzed tracks first if you want to keep them. "
+            "You have analyzed tracks that have not been rendered.\n\n"
+            "Closing clears the results table. Analyze again to restore it "
+            "from the measurement cache, then render. "
             "Are you sure you want to quit?"
         )
 
