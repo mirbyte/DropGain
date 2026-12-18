@@ -181,7 +181,7 @@ class CTkNumberInput(ctk.CTkFrame):
         cursor = "hand2" if state == "normal" else ""
         self.btn_minus.configure(state=state, cursor=cursor)
         self.btn_plus.configure(state=state, cursor=cursor)
-        self.entry.configure(state=state)
+        self.entry.configure(state=state, text_color=FG_MUTED if state == "disabled" else FG_MAIN)
 
     def destroy(self) -> None:
         if self._text_trace is not None:
