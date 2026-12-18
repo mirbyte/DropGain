@@ -32,10 +32,12 @@ from analysis import (
     MAX_ANALYSIS_WORKER_THREADS,
     PROCESSED_SUFFIX,
     TrackRow,
+    append_note,
     apply_track_decision,
     benchmark_timer,
     build_summary,
     check_ffmpeg_available,
+    clamp_low_end_eq_shelf_hz,
     decision_from_row,
     ffprobe_audio_info,
     find_audio_files,
@@ -47,7 +49,15 @@ from analysis import (
     row_to_csv_dict,
     sort_track_rows_by_path,
 )
+from analysis_cache import (
+    MANUAL_CHECK_WARNING,
+    AnalysisCache,
+    analysis_measurement_key,
+    default_analysis_cache_path,
+    row_from_cached_payload,
+)
 from processing import (
+    apply_analyze_only_result,
     process_track,
     render_analyzed_row,
     row_should_use_limiter,
@@ -326,6 +336,66 @@ def refresh_analyzed_render_statuses(
     return would_process
 
 
+def restore_cached_analysis_row(
+    settings: DropGainSettings,
+    path: str,
+    payload: dict[str, object],
+    *,
+    source_folder_name: str,
+    output_path: str | None,
+    apply_gain_threshold: bool,
+) -> tuple[TrackRow, dict[str, object]]:
+    """Rebuild an analyzed row from cached measurements and current settings."""
+    source_info = payload.get("source_info")
+    if not isinstance(source_info, dict):
+        raise ValueError("cached source metadata is missing")
+
+    row = row_from_cached_payload(
+        path,
+        payload,
+        source_folder_name=source_folder_name,
+        output_format_mode=settings.output_format_mode,
+        include_source_format=settings.include_source_format,
+        output_root=settings.output_root,
+        source_root=settings.folder,
+        output_path=output_path,
+    )
+    decision = decision_from_row(
+        row,
+        target_low=settings.target_low_lufs,
+        target_high=settings.target_high_lufs,
+        max_reduction_db=settings.max_reduction_db,
+        peak_ceiling_dbfs=settings.peak_ceiling_dbfs,
+        normalization_mode=settings.normalization_mode,
+        bass_max_reduction_db=settings.bass_max_reduction_db,
+        bass_penalty_start_db=settings.bass_penalty_start_db,
+        bass_penalty_full_db=settings.bass_penalty_full_db,
+        bass_treatment=settings.bass_treatment,
+        allow_risky_true_peak_boost=settings.allow_risky_true_peak_boost,
+    )
+    apply_track_decision(row, decision, limiter_engine=settings.limiter_engine)
+
+    low_end_eq_db = parse_float_or_default(row.get("low_end_eq_db"), 0.0)
+    if low_end_eq_db > 0.01:
+        shelf_hz = clamp_low_end_eq_shelf_hz(settings.low_end_eq_shelf_hz)
+        row["decision_notes"] = append_note(
+            row["decision_notes"],
+            f"low-end EQ shelf -{low_end_eq_db:.2f} dB at {shelf_hz:.0f} Hz",
+        )
+    if decision.manual_check_required == "yes":
+        row["warnings"] = append_note(row.get("warnings", ""), MANUAL_CHECK_WARNING)
+
+    apply_analyze_only_result(
+        row,
+        limiter_engine=settings.limiter_engine,
+        mp3_threshold=settings.mp3_threshold,
+        lossless_threshold=settings.lossless_threshold,
+        allow_risky_true_peak_boost=settings.allow_risky_true_peak_boost,
+        apply_gain_threshold=apply_gain_threshold,
+    )
+    return row, source_info
+
+
 def recompute_row_decision(
     settings: DropGainSettings,
     row: TrackRow,
@@ -435,6 +505,7 @@ def run_analysis_job(
     emit_summary: bool = True,
     emit_finished: bool = True,
     apply_gain_threshold: bool = True,
+    cache_path: str | None = None,
 ) -> tuple[list[TrackRow], dict[str, AnalyzedWorkItem]]:
     """Analyze all source files and return rows plus reusable source metadata.
 
@@ -485,10 +556,21 @@ def run_analysis_job(
 
     completed = 0
     errors = 0
+    cache_hits = 0
+    cache_misses = 0
     all_rows: list[TrackRow] = []
     work_items: dict[str, AnalyzedWorkItem] = {}
     run_counts = dict(empty_counts)
     write_lock = threading.Lock()
+    analysis_key = analysis_measurement_key(
+        window_seconds=settings.window_seconds,
+        hop_seconds=settings.hop_seconds,
+        bass_treatment=settings.bass_treatment,
+        low_end_eq_max_db=settings.low_end_eq_max_db,
+        low_end_eq_shelf_hz=settings.low_end_eq_shelf_hz,
+        bass_penalty_start_db=settings.bass_penalty_start_db,
+        bass_penalty_full_db=settings.bass_penalty_full_db,
+    )
 
     def count_completed_row(row: TrackRow) -> None:
         status = row["processing_status"]
@@ -518,7 +600,7 @@ def run_analysis_job(
         return progress.snapshot(completed, errors, run_counts)
 
     def process_one(path: str) -> None:
-        nonlocal completed, errors
+        nonlocal completed, errors, cache_hits, cache_misses
 
         if cancel_flag.is_set():
             return
@@ -528,37 +610,69 @@ def run_analysis_job(
             source_mtime_ns = stat.st_mtime_ns
             source_size = stat.st_size
 
-            row, error_msg, used_source_info = process_track(
-                path=path,
-                target_low=settings.target_low_lufs,
-                target_high=settings.target_high_lufs,
-                window_seconds=settings.window_seconds,
-                hop_seconds=settings.hop_seconds,
-                max_reduction=settings.max_reduction_db,
-                bass_max_reduction=settings.bass_max_reduction_db,
-                bass_penalty_start_db=settings.bass_penalty_start_db,
-                bass_penalty_full_db=settings.bass_penalty_full_db,
-                bass_treatment=settings.bass_treatment,
-                low_end_eq_max_db=settings.low_end_eq_max_db,
-                low_end_eq_shelf_hz=settings.low_end_eq_shelf_hz,
-                peak_ceiling=settings.peak_ceiling_dbfs,
-                normalization_mode=settings.normalization_mode,
-                analyze_only=True,
-                mp3_threshold=settings.mp3_threshold,
-                lossless_threshold=settings.lossless_threshold,
-                output_format_mode=settings.output_format_mode,
-                allow_risky_true_peak_boost=settings.allow_risky_true_peak_boost,
-                apply_gain_threshold=apply_gain_threshold,
-                output_root=settings.output_root,
-                source_root=settings.folder,
-                source_folder_name=source_folder_name,
-                limiter_engine=settings.limiter_engine,
-                include_source_format=settings.include_source_format,
-                output_path=output_path_by_source.get(path),
-            )
+            row: TrackRow | None = None
+            error_msg = ""
+            used_source_info: dict[str, object] | None = None
+            from_cache = False
+            cached_payload = cache.lookup(path, analysis_key, source_size, source_mtime_ns)
+            if cached_payload is not None:
+                try:
+                    row, used_source_info = restore_cached_analysis_row(
+                        settings,
+                        path,
+                        cached_payload,
+                        source_folder_name=source_folder_name,
+                        output_path=output_path_by_source.get(path),
+                        apply_gain_threshold=apply_gain_threshold,
+                    )
+                    from_cache = True
+                except Exception as exc:
+                    logger.warning("Analysis cache restore failed for %s: %s", path, exc)
+                    row = None
+                    used_source_info = None
+
+            if not from_cache:
+                row, error_msg, used_source_info = process_track(
+                    path=path,
+                    target_low=settings.target_low_lufs,
+                    target_high=settings.target_high_lufs,
+                    window_seconds=settings.window_seconds,
+                    hop_seconds=settings.hop_seconds,
+                    max_reduction=settings.max_reduction_db,
+                    bass_max_reduction=settings.bass_max_reduction_db,
+                    bass_penalty_start_db=settings.bass_penalty_start_db,
+                    bass_penalty_full_db=settings.bass_penalty_full_db,
+                    bass_treatment=settings.bass_treatment,
+                    low_end_eq_max_db=settings.low_end_eq_max_db,
+                    low_end_eq_shelf_hz=settings.low_end_eq_shelf_hz,
+                    peak_ceiling=settings.peak_ceiling_dbfs,
+                    normalization_mode=settings.normalization_mode,
+                    analyze_only=True,
+                    mp3_threshold=settings.mp3_threshold,
+                    lossless_threshold=settings.lossless_threshold,
+                    output_format_mode=settings.output_format_mode,
+                    allow_risky_true_peak_boost=settings.allow_risky_true_peak_boost,
+                    apply_gain_threshold=apply_gain_threshold,
+                    output_root=settings.output_root,
+                    source_root=settings.folder,
+                    source_folder_name=source_folder_name,
+                    limiter_engine=settings.limiter_engine,
+                    include_source_format=settings.include_source_format,
+                    output_path=output_path_by_source.get(path),
+                )
+                if not error_msg and row is not None and used_source_info is not None:
+                    cache.store(
+                        path,
+                        analysis_key,
+                        source_size,
+                        source_mtime_ns,
+                        row,
+                        used_source_info,
+                    )
 
             if error_msg:
                 with write_lock:
+                    cache_misses += 1
                     errors += 1
                     completed += 1
                     error_row = row if row is not None else make_error_track_row(
@@ -606,6 +720,10 @@ def run_analysis_job(
                             source_size=source_size,
                         )
                 completed += 1
+                if from_cache:
+                    cache_hits += 1
+                else:
+                    cache_misses += 1
                 if row is None:
                     errors += 1
                     error_row = make_error_track_row(
@@ -632,6 +750,9 @@ def run_analysis_job(
                     return
 
                 count_completed_row(row)
+                if from_cache:
+                    on_progress("tick", tick())
+                    return
 
                 processing_status = row["processing_status"]
                 filename = row["filename"]
@@ -697,6 +818,7 @@ def run_analysis_job(
 
         except Exception as exc:
             with write_lock:
+                cache_misses += 1
                 errors += 1
                 completed += 1
                 error_row = make_error_track_row(
@@ -723,17 +845,19 @@ def run_analysis_job(
                 on_progress("tick", tick())
 
     csv_batch: CsvBatchWriter | None = None
-    if settings.write_csv:
-        csv_batch = CsvBatchWriter(settings.csv_path, CSV_FIELDNAMES)
-
+    cache = AnalysisCache.open(cache_path or default_analysis_cache_path(), logger)
     try:
+        if settings.write_csv:
+            csv_batch = CsvBatchWriter(settings.csv_path, CSV_FIELDNAMES)
         _run_parallel(files, process_one, settings.analysis_workers, cancel_flag, get_worker_limit)
     finally:
         if csv_batch is not None:
             csv_batch.close()
+        cache.close()
 
     elapsed = time.time() - started_at
     csv_output = settings.csv_path if settings.write_csv else None
+    logger.info("Cache: %s reused, %s measured", cache_hits, cache_misses)
 
     if cancel_flag.is_set():
         logger.warning("Cancelled. Analysis results remain saved.")
@@ -764,6 +888,7 @@ def run_batch_job(
     logger: logging.Logger,
     *,
     get_worker_limit: Callable[[], int] | None = None,
+    cache_path: str | None = None,
 ) -> tuple[list[TrackRow], dict[str, AnalyzedWorkItem]]:
     """Analyze the library, then render rows that remain eligible to process.
 
@@ -781,6 +906,7 @@ def run_batch_job(
         emit_summary=False,
         emit_finished=False,
         apply_gain_threshold=settings.apply_render_gain_threshold,
+        cache_path=cache_path,
     )
     if cancel_flag.is_set():
         return rows, work_items

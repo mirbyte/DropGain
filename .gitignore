@@ -52,6 +52,8 @@ desktop.ini
 # DropGain runtime / user data
 dropgain_settings.json
 drop_lufs_settings.json
+data/
+dropgain_analysis_cache.sqlite*
 *.csv
 *.log
 

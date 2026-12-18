@@ -3386,6 +3386,38 @@ def render_analyzed_row(
     return metadata_status, metadata_message, audio_status, audio_message
 
 
+def apply_analyze_only_result(
+    row: TrackRow,
+    *,
+    limiter_engine: str,
+    mp3_threshold: float,
+    lossless_threshold: float,
+    allow_risky_true_peak_boost: bool,
+    apply_gain_threshold: bool,
+) -> None:
+    """Set processing engine and analyze-only status from the current decision."""
+    use_limiter = row_should_use_limiter(row)
+    row["processing_engine"] = (
+        processing_engine_for_limiter(limiter_engine) if use_limiter else PROCESSING_ENGINE_CLEAN_GAIN
+    )
+
+    should_process, status = should_process_row(
+        row,
+        mp3_threshold=mp3_threshold,
+        lossless_threshold=lossless_threshold,
+        allow_risky_true_peak_boost=allow_risky_true_peak_boost,
+        apply_gain_threshold=apply_gain_threshold,
+    )
+    if should_process:
+        row["processing_status"] = "analyzed_would_process"
+    else:
+        row["processing_status"] = f"analyzed_{status}"
+
+    row["processing_error"] = ""
+    row["audio_verification"] = "not_applicable"
+    row["metadata_verification"] = "not_applicable"
+
+
 def process_track(
     path: str,
     target_low: float,
@@ -3461,6 +3493,17 @@ def process_track(
             output_path=output_path,
         )
 
+        if analyze_only:
+            apply_analyze_only_result(
+                row,
+                limiter_engine=limiter_engine,
+                mp3_threshold=mp3_threshold,
+                lossless_threshold=lossless_threshold,
+                allow_risky_true_peak_boost=allow_risky_true_peak_boost,
+                apply_gain_threshold=apply_gain_threshold,
+            )
+            return row, "", resolved_source_info
+
         use_limiter = row_should_use_limiter(row)
         row["processing_engine"] = processing_engine_for_limiter(limiter_engine) if use_limiter else PROCESSING_ENGINE_CLEAN_GAIN
 
@@ -3472,17 +3515,7 @@ def process_track(
             apply_gain_threshold=apply_gain_threshold,
         )
 
-        if analyze_only:
-            if should_process:
-                row["processing_status"] = "analyzed_would_process"
-            else:
-                row["processing_status"] = f"analyzed_{status}"
-
-            row["processing_error"] = ""
-            row["audio_verification"] = "not_applicable"
-            row["metadata_verification"] = "not_applicable"
-
-        elif should_process:
+        if should_process:
             render_analyzed_row(
                 row,
                 input_path=path,

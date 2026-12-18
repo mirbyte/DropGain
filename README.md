@@ -104,7 +104,7 @@ Source folder  →  Analyze  →  Review table / waveform  →  Render  →  *_D
 3. Optional **Library Tuning**.
 4. **Render Analyzed** for a cached batch (sources and settings unchanged).
 
-Analysis caches `ffprobe` metadata per file; render reuses it when source size and mtime are unchanged.
+Analysis caches `ffprobe` metadata per file; render reuses it when source size and mtime are unchanged. Repeat analysis also reuses stored measurements from `data/dropgain_analysis_cache.sqlite` when path, size, mtime, and analysis settings match. Deleting that cache file is safe.
 
 ## How it works
 
@@ -273,6 +273,7 @@ No packaged build. From source only:
 | `gui_utils.py` | DPI awareness, tooltips, queue log handler, window sizing |
 | `supporter.py` | Supporter-code verification |
 | `analysis.py` | Measurement, gain logic, discovery, CSV schema |
+| `analysis_cache.py` | Persistent per-file measurement cache for repeat analysis |
 | `processing.py` | Render paths, limiter (Pro-L 2 / LoudMax) host, metadata |
 | `jobs.py` | Analyze / render / batch jobs, worker pools |
 | `build.py` | Windows onedir release assembly (PyInstaller + bundled FFmpeg) |
