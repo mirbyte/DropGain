@@ -700,6 +700,7 @@ class PreferencesPage(ctk.CTkFrame):
         integer: bool = False,
         width: int = 64,
         padx: tuple[int, int] = (0, 12),
+        input_gap: int = 7,
         tooltip: str = "",
         columnspan: int = 1,
         remember: list[CTkNumberInput] | None = None,
@@ -719,7 +720,7 @@ class PreferencesPage(ctk.CTkFrame):
             button_font=self.app._font(SETTINGS_TEXT, "bold"),
             app=self.app,
         )
-        number_input.pack(side="left", padx=(7, 4))
+        number_input.pack(side="left", padx=(input_gap, 4))
         self._number_inputs.append(number_input)
         if remember is not None:
             remember.append(number_input)
@@ -1007,28 +1008,46 @@ class PreferencesPage(ctk.CTkFrame):
         grid.grid(row=1, column=0, sticky="ew")
         grid.grid_columnconfigure((0, 1), weight=1)
 
-        self.app._label(
-            grid,
+        thresholds = ctk.CTkFrame(grid, fg_color="transparent")
+        thresholds.grid(row=0, column=0, columnspan=2, sticky="ew")
+        threshold_label = self.app._label(
+            thresholds,
             text="Minimum gain change to render",
             color=FG_MUTED,
             bg=BG_CARD,
             size=SETTINGS_TEXT,
-        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        )
+        threshold_label.grid(row=0, column=0, columnspan=3, sticky="w", padx=(0, 24), pady=(0, 6))
 
-        self._labeled_number(
-            grid, 1, 0, "MP3", self.app.var_mp3_threshold, 0.0, 6.0, 0.05, "dB",
+        mp3 = self._labeled_number(
+            thresholds, 1, 1, "MP3", self.app.var_mp3_threshold, 0.0, 6.0, 0.05, "dB",
             tooltip=(
                 "Minimum gain change before an MP3 is rendered. MP3 defaults higher because re-encoding is lossy."
             ),
         )
-        self._labeled_number(
-            grid, 1, 1, "Lossless", self.app.var_lossless_threshold, 0.0, 6.0, 0.05, "dB",
+        lossless = self._labeled_number(
+            thresholds, 1, 2, "Lossless", self.app.var_lossless_threshold, 0.0, 6.0, 0.05, "dB",
             padx=(0, 0),
             tooltip="Minimum gain change before FLAC, WAV, or AIFF files are rendered.",
         )
 
+        def layout_thresholds(event: tk.Event) -> None:
+            required_width = sum(widget.winfo_reqwidth() for widget in (threshold_label, mp3, lossless))
+            required_width += threshold_label.grid_info()["padx"][1] + mp3.grid_info()["padx"][1]
+            single_row = event.width >= required_width
+            if single_row == (threshold_label.grid_info()["row"] == 1):
+                return
+            threshold_label.grid(
+                row=1 if single_row else 0, column=0, columnspan=1 if single_row else 3,
+                sticky="w", padx=(0, 24), pady=(2, 4) if single_row else (0, 6),
+            )
+
+        # CTkFrame.bind targets its canvas, not the frame.
+        tk.Misc.bind(thresholds, "<Configure>", layout_thresholds, add="+")
+
         self._labeled_number(
             grid, 2, 0, "Max limiter reduction", self.app.var_max_reduction, 0.0, 20.0, 0.1, "dB",
+            input_gap=13,
             tooltip=(
                 "Maximum amount DropGain is allowed to turn down an overly loud track. "
                 "This prevents extreme level changes from changing the intended energy of the master."
