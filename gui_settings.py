@@ -938,7 +938,7 @@ class PreferencesPage(ctk.CTkFrame):
         grid.grid(row=1, column=0, sticky="ew")
         grid.grid_columnconfigure((0, 1), weight=1)
 
-        self._labeled_number(
+        window = self._labeled_number(
             grid, 0, 0, "Window", self.app.var_window,
             MIN_LOUD_SECTION_WINDOW_SECONDS, MAX_LOUD_SECTION_WINDOW_SECONDS, 5.0, "sec",
             tooltip=(
@@ -946,7 +946,7 @@ class PreferencesPage(ctk.CTkFrame):
                 "30 seconds is a good EDM default because it captures a drop or chorus instead of a tiny transient."
             ),
         )
-        self._labeled_number(
+        hop = self._labeled_number(
             grid, 0, 1, "Hop", self.app.var_hop,
             MIN_LOUD_SECTION_HOP_SECONDS, MAX_LOUD_SECTION_HOP_SECONDS, 5.0, "sec",
             padx=(0, 0),
@@ -955,7 +955,7 @@ class PreferencesPage(ctk.CTkFrame):
                 "higher values are faster but may miss the exact loudest drop."
             ),
         )
-        self._labeled_number(
+        workers = self._labeled_number(
             grid, 1, 0, "Analysis workers", self.app.var_workers,
             MIN_ANALYSIS_WORKER_THREADS, MAX_ANALYSIS_WORKER_THREADS, 1.0, "",
             integer=True,
@@ -965,6 +965,21 @@ class PreferencesPage(ctk.CTkFrame):
                 "but can also make the computer feel busy. Limiter rendering stays single-threaded."
             ),
         )
+
+        def layout_numbers(event: tk.Event) -> None:
+            required_width = sum(cell.winfo_reqwidth() for cell in (window, hop, workers))
+            required_width += 2 * window.grid_info()["padx"][1]
+            single_row = event.width >= required_width
+            if single_row == (workers.grid_info()["row"] == 0):
+                return
+            grid.grid_columnconfigure(2, weight=int(single_row))
+            workers.grid(
+                row=0 if single_row else 1, column=2 if single_row else 0,
+                sticky="w", padx=(12, 0) if single_row else 0, pady=(2, 4),
+            )
+
+        # CTkFrame.bind targets its canvas, not the frame.
+        tk.Misc.bind(grid, "<Configure>", layout_numbers, add="+")
 
         self.chk_include_subfolders = ctk.CTkCheckBox(
             card,
