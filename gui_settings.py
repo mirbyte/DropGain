@@ -91,6 +91,7 @@ class CTkNumberInput(ctk.CTkFrame):
         increment: float,
         width: int = 76,
         integer: bool = False,
+        clamp_on_commit: bool = False,
         entry_font: Any = None,
         button_font: Any = None,
         app: Any = None,
@@ -101,6 +102,7 @@ class CTkNumberInput(ctk.CTkFrame):
         self._to = float(to)
         self._increment = float(increment)
         self._integer = integer
+        self._clamp_on_commit = clamp_on_commit
         self._app = app
         self._syncing = False
         # CTkEntry calls textvariable.get() on every edit. DoubleVar/IntVar raise TclError while the box is empty, so the entry holds a StringVar.
@@ -226,6 +228,8 @@ class CTkNumberInput(ctk.CTkFrame):
         parsed = self._parse(self._text.get())
         if parsed is None or self._same(parsed, self._read_variable()):
             return
+        if self._clamp_on_commit and not self._from <= parsed <= self._to:
+            return
         stored = int(round(parsed)) if self._integer else parsed
         self._syncing = True
         try:
@@ -283,7 +287,7 @@ class CTkNumberInput(ctk.CTkFrame):
 
     def _commit_text(self, _event: object = None) -> None:
         parsed = self._parse(self._text.get(), strict_integer=False)
-        self._commit_value(self._read_variable() if parsed is None else parsed, clamp=False)
+        self._commit_value(self._read_variable() if parsed is None else parsed, clamp=self._clamp_on_commit)
 
     def _step(self, delta: float) -> None:
         parsed = self._parse(self._text.get(), strict_integer=False)
@@ -299,6 +303,7 @@ class PreferencesPage(ctk.CTkFrame):
         self.app = app
         self._number_inputs: list[CTkNumberInput] = []
         self._bass_trim_inputs: list[CTkNumberInput] = []
+        self._worker_inputs: list[CTkNumberInput] = []
         self._setting_card_frames: list[ctk.CTkFrame] = []
         self._preferences_single_column = False
         self._layout_after_id: str | None = None
@@ -371,16 +376,16 @@ class PreferencesPage(ctk.CTkFrame):
         footer = ctk.CTkFrame(self, fg_color="transparent")
         footer.grid(row=1, column=0, sticky="ew", padx=PAGE_PADX, pady=(0, SPACE_3))
         footer_button_height = 40
-        btn_reset_defaults = app._button(
+        self.btn_reset_defaults = app._button(
             footer,
             text="Reset Defaults",
             command=app._reset_defaults,
         )
-        btn_reset_defaults.configure(
+        self.btn_reset_defaults.configure(
             height=footer_button_height,
             corner_radius=BUTTON_CORNER_RADIUS,
         )
-        btn_reset_defaults.pack(side="left")
+        self.btn_reset_defaults.pack(side="left")
         self.btn_system_check = app._button(
             footer,
             text="Check Limiter / System",
@@ -507,7 +512,8 @@ class PreferencesPage(ctk.CTkFrame):
         self._controls_state = state
 
         for number_input in self._number_inputs:
-            number_input.configure_state(state)
+            if number_input not in self._worker_inputs:
+                number_input.configure_state(state)
         for widget in (
             self.mode_menu,
             self.limiter_engine_menu,
@@ -519,6 +525,7 @@ class PreferencesPage(ctk.CTkFrame):
             self.chk_include_source_format,
             self.chk_write_csv,
             self.csv_display,
+            self.btn_reset_defaults,
             self.btn_system_check,
         ):
             widget.configure(state=state)
@@ -698,6 +705,7 @@ class PreferencesPage(ctk.CTkFrame):
         unit: str = "",
         *,
         integer: bool = False,
+        clamp_on_commit: bool = False,
         width: int = 64,
         padx: tuple[int, int] = (0, 12),
         input_gap: int = 7,
@@ -715,6 +723,7 @@ class PreferencesPage(ctk.CTkFrame):
             to=to,
             increment=increment,
             integer=integer,
+            clamp_on_commit=clamp_on_commit,
             width=width,
             entry_font=self.app._font(SETTINGS_TEXT),
             button_font=self.app._font(SETTINGS_TEXT, "bold"),
@@ -957,13 +966,15 @@ class PreferencesPage(ctk.CTkFrame):
             ),
         )
         workers = self._labeled_number(
-            grid, 1, 0, "Analysis workers", self.app.var_workers,
+            grid, 1, 0, "Workers", self.app.var_workers,
             MIN_ANALYSIS_WORKER_THREADS, MAX_ANALYSIS_WORKER_THREADS, 1.0, "",
             integer=True,
+            clamp_on_commit=True,
             padx=(0, 0),
+            remember=self._worker_inputs,
             tooltip=(
-                "Number of files analyzed at once. Higher can speed up scanning on strong CPUs, "
-                "but can also make the computer feel busy. Limiter rendering stays single-threaded."
+                "Number of files analyzed or rendered with clean gain at once. "
+                "Changes apply during the run without stopping active files. Limiter rendering uses one worker."
             ),
         )
 

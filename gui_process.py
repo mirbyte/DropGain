@@ -6,12 +6,17 @@ RESULTS_EMPTY_PLACEHOLDER = (
     "No tracks analyzed yet.\nSelect a source folder and click Analyze."
 )
 
+from pathlib import Path
+import re
+import struct
+import sys
 from typing import TYPE_CHECKING, Any
 
 import tkinter as tk
 from tkinter import scrolledtext, ttk
 
 import customtkinter as ctk
+from PIL import Image
 
 from gui_utils import resolve_table_cell_family, telemetry_caption
 from gui_theme import (
@@ -65,6 +70,19 @@ from gui_utils import TreeviewHeadingTooltip, logical_widget_width
 if TYPE_CHECKING:
     from gui_tk import App
 
+if sys.platform == "win32":
+    from ctypes import windll, wintypes
+
+    _create_region = windll.gdi32.ExtCreateRegion
+    _create_region.argtypes = (wintypes.LPVOID, wintypes.DWORD, wintypes.LPCSTR)
+    _create_region.restype = wintypes.HRGN
+    _delete_region = windll.gdi32.DeleteObject
+    _delete_region.argtypes = (wintypes.HGDIOBJ,)
+    _delete_region.restype = wintypes.BOOL
+    _set_window_region = windll.user32.SetWindowRgn
+    _set_window_region.argtypes = (wintypes.HWND, wintypes.HRGN, wintypes.BOOL)
+    _set_window_region.restype = wintypes.INT
+
 
 class ProcessPage(ctk.CTkFrame):
     """Current processing workflow: folder picker, actions, table, waveform/log."""
@@ -79,11 +97,69 @@ class ProcessPage(ctk.CTkFrame):
         self._settings_wrap = PROCESS_SETTINGS_WRAP_WIDTH
         self._refresh_after_id: str | None = None
         self._align_after_id: str | None = None
+        self._witch_frames: list[ctk.CTkImage] | None = None
+        self._witch_after_id: str | None = None
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
         self._build(app)
         self.bind("<Configure>", self._on_page_configure, add="+")
         self._schedule_refresh_layout(idle=True)
+
+    def set_processing_animation(self, active: bool) -> None:
+        if not active:
+            if self._witch_after_id is not None:
+                self.after_cancel(self._witch_after_id)
+                self._witch_after_id = None
+                self._witch_label.place_forget()
+            return
+        if self._witch_after_id is not None:
+            return
+        if self._witch_frames is None:
+            run_dir = Path(__file__).resolve().parent / "assets" / "LittleWitch" / "Run"
+            frames = []
+            try:
+                for path in sorted(run_dir.glob("MayaRun*.png")):
+                    with Image.open(path) as image:
+                        frames.append(ctk.CTkImage(image.convert("RGBA"), size=(56, 59)))
+            except OSError:
+                self._app._logger.warning("Could not load LittleWitch animation frames.", exc_info=True)
+                frames.clear()
+            self._witch_frames = frames
+        if not self._witch_frames:
+            return
+
+        self._show_witch_frame(0)
+        self._witch_label.place(in_=self._app.results_table, relx=0.5, rely=1.0, y=-8, anchor="s")
+        self._witch_label.lift()
+
+    def _show_witch_frame(self, index: int) -> None:
+        frames = self._witch_frames
+        if frames:
+            self._witch_label.configure(image=frames[index])
+            self._clip_witch_frame()
+            self._witch_after_id = self.after(80, self._show_witch_frame, (index + 1) % len(frames))
+
+    def _clip_witch_frame(self, _event: tk.Event | None = None) -> None:
+        if sys.platform != "win32":
+            return
+        label = self._witch_label
+        frame = label.cget("image")
+        width, height = label.winfo_width(), label.winfo_height()
+        if frame is None or min(width, height) <= 1:
+            return
+        alpha = frame.cget("light_image").resize((width, height)).getchannel("A")
+        mask = alpha.point([0] * 128 + [255] * 128).tobytes()
+        # A Win32 region is a list of rectangles in scanline order.
+        rects = [
+            struct.pack("<4i", run.start(), y, run.end(), y + 1)
+            for y in range(height)
+            for run in re.finditer(rb"\xff+", mask[y * width:(y + 1) * width])
+        ]
+        data = struct.pack("<4I4i", 32, 1, len(rects), 16 * len(rects), 0, 0, width, height) + b"".join(rects)
+        region = _create_region(None, len(data), data)
+        # Windows takes ownership only if the region is applied successfully.
+        if region and not _set_window_region(label.winfo_id(), region, True):
+            _delete_region(region)
 
     def refresh_layout(self) -> None:
         self._refresh_after_id = None
@@ -562,6 +638,9 @@ class ProcessPage(ctk.CTkFrame):
             justify="center",
         )
         app.results_empty_label.grid(row=0, column=0, sticky="nsew")
+        self._witch_label = ctk.CTkLabel(review, text="", width=0, height=0, corner_radius=0, bg_color=BG_PANEL)
+        if sys.platform == "win32":
+            tk.Misc.bind(self._witch_label, "<Configure>", self._clip_witch_frame, add="+")
         app._update_results_empty_state(has_rows=False)
 
         output_card = app._card(self, BG_PANEL, (CARD_PAD, SPACE_2))

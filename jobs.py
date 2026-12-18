@@ -13,10 +13,10 @@ import logging
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, TypeVar
 
 from analysis import (
     APP_TITLE,
@@ -29,6 +29,7 @@ from analysis import (
     DEFAULT_LOW_END_EQ_SHELF_HZ,
     DEFAULT_LIMITER_ENGINE,
     DEFAULT_OUTPUT_FORMAT_MODE,
+    MAX_ANALYSIS_WORKER_THREADS,
     PROCESSED_SUFFIX,
     TrackRow,
     apply_track_decision,
@@ -59,6 +60,52 @@ _PROGRESS_ETA_ALPHA = 0.3
 _PROGRESS_ETA_CUMULATIVE_BLEND = 0.9
 # Slow EMA on the displayed tracks/sec so the UI rate does not jump every completion.
 _PROGRESS_RATE_ALPHA = 0.12
+_WORK_ITEM = TypeVar("_WORK_ITEM")
+
+
+def _run_parallel(
+    items: Iterable[_WORK_ITEM],
+    work: Callable[[_WORK_ITEM], None],
+    initial_workers: int,
+    cancel_flag: threading.Event,
+    get_worker_limit: Callable[[], int] | None,
+    *,
+    thread_name_prefix: str = "",
+) -> None:
+    pool_size = max(1, int(initial_workers))
+    if get_worker_limit is not None:
+        pool_size = max(pool_size, MAX_ANALYSIS_WORKER_THREADS)
+    remaining = iter(items)
+    pending: set[Future[None]] = set()
+    exhausted = False
+
+    with ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix=thread_name_prefix) as pool:
+        try:
+            while not cancel_flag.is_set():
+                while not exhausted and not cancel_flag.is_set():
+                    limit = pool_size if get_worker_limit is None else max(1, min(pool_size, get_worker_limit()))
+                    if len(pending) >= limit:
+                        break
+                    try:
+                        item = next(remaining)
+                    except StopIteration:
+                        exhausted = True
+                        break
+                    pending.add(pool.submit(work, item))
+
+                if not pending:
+                    break
+                # Recheck the live limit even when no file has finished.
+                done, pending = wait(
+                    pending,
+                    timeout=0.1 if get_worker_limit is not None and not exhausted else None,
+                    return_when=FIRST_COMPLETED,
+                )
+                for future in done:
+                    future.result()
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 class JobProgressTicker:
@@ -384,6 +431,7 @@ def run_analysis_job(
     cancel_flag: threading.Event,
     logger: logging.Logger,
     *,
+    get_worker_limit: Callable[[], int] | None = None,
     emit_summary: bool = True,
     emit_finished: bool = True,
     apply_gain_threshold: bool = True,
@@ -419,7 +467,7 @@ def run_analysis_job(
     total = len(files)
 
     logger.info("Found %s supported original audio files.", total)
-    logger.info("Analysis workers: %s", max(1, int(settings.analysis_workers)))
+    logger.info("Analysis workers: %s", max(1, int(settings.analysis_workers if get_worker_limit is None else get_worker_limit())))
     on_progress("phase", "analyze")
     on_progress("progress_max", total)
     on_progress("summary_counts", dict(empty_counts))
@@ -679,20 +727,7 @@ def run_analysis_job(
         csv_batch = CsvBatchWriter(settings.csv_path, CSV_FIELDNAMES)
 
     try:
-        pool = ThreadPoolExecutor(max_workers=max(1, int(settings.analysis_workers)))
-        futures = [pool.submit(process_one, path) for path in files]
-
-        try:
-            for _future in as_completed(futures):
-                if cancel_flag.is_set():
-                    break
-        finally:
-            if cancel_flag.is_set():
-                for future in futures:
-                    future.cancel()
-                pool.shutdown(wait=True, cancel_futures=True)
-            else:
-                pool.shutdown(wait=True)
+        _run_parallel(files, process_one, settings.analysis_workers, cancel_flag, get_worker_limit)
     finally:
         if csv_batch is not None:
             csv_batch.close()
@@ -727,6 +762,8 @@ def run_batch_job(
     on_progress: Callable[[str, Any], None],
     cancel_flag: threading.Event,
     logger: logging.Logger,
+    *,
+    get_worker_limit: Callable[[], int] | None = None,
 ) -> tuple[list[TrackRow], dict[str, AnalyzedWorkItem]]:
     """Analyze the library, then render rows that remain eligible to process.
 
@@ -740,6 +777,7 @@ def run_batch_job(
         on_progress,
         cancel_flag,
         logger,
+        get_worker_limit=get_worker_limit,
         emit_summary=False,
         emit_finished=False,
         apply_gain_threshold=settings.apply_render_gain_threshold,
@@ -770,6 +808,7 @@ def run_batch_job(
             logger,
             work_items=work_items,
             render_indices=render_indices,
+            get_worker_limit=get_worker_limit,
             emit_summary=False,
             emit_finished=False,
         )
@@ -816,6 +855,7 @@ def run_processing_job(
     logger: logging.Logger,
     work_items: dict[str, AnalyzedWorkItem] | None = None,
     *,
+    get_worker_limit: Callable[[], int] | None = None,
     render_indices: set[int] | frozenset[int] | None = None,
     refresh_stale_would_process: bool = False,
     emit_summary: bool = True,
@@ -885,7 +925,7 @@ def run_processing_job(
         total,
         sum(1 for row in rows_to_process if not row_should_use_limiter(row)),
         sum(1 for row in rows_to_process if row_should_use_limiter(row)),
-        max(1, int(settings.render_workers)),
+        max(1, int(settings.render_workers if get_worker_limit is None else get_worker_limit())),
     )
     on_progress("phase", "render")
     on_progress("progress_max", total)
@@ -1042,20 +1082,14 @@ def run_processing_job(
 
     try:
         if clean_rows:
-            with ThreadPoolExecutor(
-                max_workers=max(1, int(settings.render_workers)),
+            _run_parallel(
+                clean_rows,
+                render_one,
+                settings.render_workers,
+                cancel_flag,
+                get_worker_limit,
                 thread_name_prefix="DropGainCleanRender",
-            ) as pool:
-                futures = [pool.submit(render_one, row) for row in clean_rows]
-                try:
-                    for future in as_completed(futures):
-                        if cancel_flag.is_set():
-                            break
-                        future.result()
-                finally:
-                    if cancel_flag.is_set():
-                        for future in futures:
-                            future.cancel()
+            )
 
         if not cancel_flag.is_set():
             for row in limiter_rows:

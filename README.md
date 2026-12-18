@@ -33,12 +33,12 @@ Analysis and rendering currently load each file fully into memory; there is no c
 If you work with long material:
 
 - Split files before processing
-- Lower **Analysis workers** in Preferences
+- Lower **Workers** in Preferences, even during a run. The limit applies to analysis and clean-gain rendering; already active files finish normally. Limiter rendering remains single-threaded.
 - Wait for updates
 
 ### Throughput (author's machine)
 
-On a Ryzen 7 with Analysis workers set to 4, full analyze + render runs have averaged around 430 tracks/hour (typical EDM-length material, Pro-L2  limiter-assisted mode). I would not go above 2 workers on that CPU even though it has 8 cores. Your numbers will vary with CPU, disk, track length, how many tracks need limiting vs clean gain, and output format.
+On a Ryzen 7 with 4 analysis workers, full analyze + render runs have averaged around 430 tracks/hour (typical EDM-length material, Pro-L2  limiter-assisted mode). I would not go above 2 workers on that CPU even though it has 8 cores. Your numbers will vary with CPU, disk, track length, how many tracks need limiting vs clean gain, and output format.
 
 ## What it does
 

@@ -220,9 +220,11 @@ def run_pyinstaller() -> None:
         str(ROOT / "assets" / "icon.ico"),
         "--add-data",
         f"fonts{os.pathsep}fonts",
-        # Window icon only. Do not add the assets folder; assets/temp is local scratch.
+        # Add only runtime assets; assets/temp is local scratch.
         "--add-data",
         f"{ROOT / 'assets' / 'icon.ico'}{os.pathsep}assets",
+        "--add-data",
+        f"{ROOT / 'assets' / 'LittleWitch' / 'Run'}{os.pathsep}assets/LittleWitch/Run",
         "--collect-all",
         "customtkinter",
         "--collect-all",

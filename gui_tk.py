@@ -64,7 +64,6 @@ from analysis import (
     DEFAULT_TARGET_HIGH_LUFS,
     DEFAULT_TARGET_LOW_LUFS,
     DEFAULT_ANALYSIS_WORKER_THREADS,
-    DEFAULT_RENDER_WORKER_THREADS,
     LIMITER_ENGINE_LOUDMAX,
     LOSSLESS_MIN_ABS_GAIN_DB,
     MAX_ANALYSIS_WORKER_THREADS,
@@ -252,6 +251,9 @@ class App(WaveformMixin, ctk.CTk):
         self._number_inputs: list[Any] = []
 
         self._init_settings_variables()
+        self._worker_limit_lock = threading.Lock()
+        self._live_worker_count = self._worker_count()
+        self.var_workers.set(self._live_worker_count)
         self._load_supporter_state()
         self._configure_logging()
         self._discard_legacy_supporter_file()
@@ -610,7 +612,7 @@ class App(WaveformMixin, ctk.CTk):
                 "target_high": float(self.var_target_high.get()),
                 "window_seconds": float(self.var_window.get()),
                 "hop_seconds": float(self.var_hop.get()),
-                "workers": int(float(self.var_workers.get())),
+                "workers": self._worker_count(),
                 "max_reduction": float(self.var_max_reduction.get()),
                 "bass_treatment": normalize_bass_treatment(self.var_bass_treatment.get()),
                 "low_end_eq_max": float(self.var_low_end_eq_max.get()),
@@ -1834,10 +1836,10 @@ class App(WaveformMixin, ctk.CTk):
         for var in (
             self.var_window,
             self.var_hop,
-            self.var_workers,
             self.var_include_subfolders,
         ):
             var.trace_add("write", self._on_analysis_setting_changed)
+        self.var_workers.trace_add("write", self._on_worker_count_changed)
         for var in (
             self.var_target_low,
             self.var_target_high,
@@ -2002,6 +2004,20 @@ class App(WaveformMixin, ctk.CTk):
         elif visible or str(label.cget("text")):
             label.configure(text="")
             label.grid_remove()
+
+    def _worker_count(self) -> int:
+        return max(MIN_ANALYSIS_WORKER_THREADS, min(MAX_ANALYSIS_WORKER_THREADS, self.var_workers.get()))
+
+    def _get_live_worker_count(self) -> int:
+        with self._worker_limit_lock:
+            return self._live_worker_count
+
+    def _on_worker_count_changed(self, *_args: str) -> None:
+        workers = self._worker_count()
+        with self._worker_limit_lock:
+            self._live_worker_count = workers
+        if not self._suspend_setting_traces:
+            self._schedule_save_settings()
 
     def _on_analysis_setting_changed(self, *args: Any) -> None:
         if self._setting_change_blocked():
@@ -2221,6 +2237,7 @@ class App(WaveformMixin, ctk.CTk):
             self._update_window_cursor()
             return
 
+        self.process_page.set_processing_animation(False)
         if self._is_preferences_active():
             if self.preferences_page is not None:
                 try:
@@ -2608,6 +2625,7 @@ class App(WaveformMixin, ctk.CTk):
         self._set_progress_indeterminate(True)
         self._refresh_results_empty_message()
         self._schedule_operation_elapsed_refresh()
+        self.process_page.set_processing_animation(True)
 
     def _set_active_phase(self, phase: str) -> None:
         leaving_preflight = self._active_phase == "preflight" and phase != "preflight"
@@ -2894,7 +2912,7 @@ class App(WaveformMixin, ctk.CTk):
             target_high = float(self.var_target_high.get())
             window_seconds = max(1.0, float(self.var_window.get()))
             hop_seconds = max(1.0, float(self.var_hop.get()))
-            workers = max(MIN_ANALYSIS_WORKER_THREADS, min(MAX_ANALYSIS_WORKER_THREADS, int(float(self.var_workers.get()))))
+            workers = self._worker_count()
             max_reduction = max(0.0, float(self.var_max_reduction.get()))
             bass_max_reduction = max(
                 MIN_BASS_MAX_BOOST_REDUCTION_DB,
@@ -2938,7 +2956,6 @@ class App(WaveformMixin, ctk.CTk):
             hop_seconds = window_seconds
             self.var_hop.set(hop_seconds)
 
-        self.var_workers.set(workers)
         self.var_normalization_mode.set(normalization_mode)
         self.var_bass_treatment.set(bass_treatment)
 
@@ -3005,11 +3022,7 @@ class App(WaveformMixin, ctk.CTk):
         else:
             self._logger.info("Bass:   %s", bass_treatment)
         self._logger.info("Limiter: %s", limiter_engine)
-        if pipeline == "review_render":
-            self._logger.info("Analysis workers: not used")
-        else:
-            self._logger.info("Analysis workers: %s", workers)
-        self._logger.info("Render workers: %s (clean gain); limiter stays single-threaded", DEFAULT_RENDER_WORKER_THREADS)
+        self._logger.info("Initial workers: %s (limiter rendering stays single-threaded)", workers)
         self._logger.info("Priority: true-peak ceiling, then loudness target")
         self._logger.info("Folder: %s", folder)
         self._logger.info("Subfolders: %s", "included" if include_subfolders else "top folder only")
@@ -3181,7 +3194,7 @@ class App(WaveformMixin, ctk.CTk):
                 normalization_mode=normalization_mode,
                 limiter_engine=limiter_engine,
                 analysis_workers=workers,
-                render_workers=DEFAULT_RENDER_WORKER_THREADS,
+                render_workers=workers,
                 analyze_only=(pipeline == "analyze_only"),
                 write_csv=write_csv,
                 mp3_threshold=mp3_threshold,
@@ -3204,6 +3217,7 @@ class App(WaveformMixin, ctk.CTk):
                     on_progress=on_progress,
                     cancel_flag=self._cancel_flag,
                     logger=self._logger,
+                    get_worker_limit=self._get_live_worker_count,
                 )
                 self._queue.put(("batch_rows", (rows, run_signature, work_items)))
             elif pipeline == "analyze_only":
@@ -3212,6 +3226,7 @@ class App(WaveformMixin, ctk.CTk):
                     on_progress=on_progress,
                     cancel_flag=self._cancel_flag,
                     logger=self._logger,
+                    get_worker_limit=self._get_live_worker_count,
                     apply_gain_threshold=settings.apply_render_gain_threshold,
                 )
                 self._queue.put(("analysis_rows", (rows, run_signature, work_items)))
@@ -3223,6 +3238,7 @@ class App(WaveformMixin, ctk.CTk):
                     cancel_flag=self._cancel_flag,
                     logger=self._logger,
                     work_items=all_analyzed_work_items,
+                    get_worker_limit=self._get_live_worker_count,
                     refresh_stale_would_process=True,
                 )
                 self._queue.put(("processing_rows", rows))
@@ -3518,10 +3534,7 @@ class App(WaveformMixin, ctk.CTk):
             folder = self.var_folder.get().strip()
             if not folder:
                 return None
-            workers = max(
-                MIN_ANALYSIS_WORKER_THREADS,
-                min(MAX_ANALYSIS_WORKER_THREADS, int(float(self.var_workers.get()))),
-            )
+            workers = self._worker_count()
             return DropGainSettings(
                 folder=folder,
                 csv_path=self.var_csv.get().strip(),
@@ -3552,7 +3565,7 @@ class App(WaveformMixin, ctk.CTk):
                 normalization_mode=normalize_normalization_mode(self.var_normalization_mode.get()),
                 limiter_engine=normalize_limiter_engine(self.var_limiter_engine.get()),
                 analysis_workers=workers,
-                render_workers=DEFAULT_RENDER_WORKER_THREADS,
+                render_workers=workers,
                 analyze_only=True,
                 write_csv=bool(self.var_write_csv.get()),
                 mp3_threshold=max(0.0, float(self.var_mp3_threshold.get())),
@@ -3725,6 +3738,7 @@ class App(WaveformMixin, ctk.CTk):
         )
 
     def _finish_close(self) -> None:
+        self.process_page.set_processing_animation(False)
         self._flush_pending_settings_save()
         self._restore_exception_handlers()
         self._shutdown_waveform_worker()
