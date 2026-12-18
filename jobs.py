@@ -57,6 +57,8 @@ CSV_FLUSH_INTERVAL_ROWS = 25
 _PROGRESS_ETA_MIN_INTERVAL_SEC = 0.35
 _PROGRESS_ETA_ALPHA = 0.3
 _PROGRESS_ETA_CUMULATIVE_BLEND = 0.9
+# Slow EMA on the displayed tracks/sec so the UI rate does not jump every completion.
+_PROGRESS_RATE_ALPHA = 0.12
 
 
 class JobProgressTicker:
@@ -67,13 +69,14 @@ class JobProgressTicker:
     therefore ``remaining_tracks * seconds_per_completion``.
     """
 
-    __slots__ = ("started_at", "total", "_last_tick_at", "_ema_spc")
+    __slots__ = ("started_at", "total", "_last_tick_at", "_ema_spc", "_ema_rate")
 
     def __init__(self, started_at: float, total: int) -> None:
         self.started_at = started_at
         self.total = total
         self._last_tick_at: float | None = None
         self._ema_spc: float | None = None
+        self._ema_rate: float | None = None
 
     def snapshot(
         self,
@@ -83,8 +86,9 @@ class JobProgressTicker:
     ) -> tuple[int, int, float, float, int, dict[str, int]]:
         now = time.time()
         elapsed = max(now - self.started_at, 0.001)
-        rate = completed / elapsed
         remaining = max(self.total - completed, 0)
+        rate = 0.0
+        eta_seconds = 0.0
 
         if completed > 0:
             cumulative_spc = elapsed / completed
@@ -105,8 +109,16 @@ class JobProgressTicker:
             self._last_tick_at = now
             spc = max(self._ema_spc, cumulative_spc * _PROGRESS_ETA_CUMULATIVE_BLEND)
             eta_seconds = remaining * spc
-        else:
-            eta_seconds = 0.0
+
+            instant_rate = completed / elapsed
+            if self._ema_rate is None:
+                self._ema_rate = instant_rate
+            else:
+                self._ema_rate = (
+                    _PROGRESS_RATE_ALPHA * instant_rate
+                    + (1.0 - _PROGRESS_RATE_ALPHA) * self._ema_rate
+                )
+            rate = self._ema_rate
 
         snapshot = dict(run_counts)
         snapshot["errors"] = errors
